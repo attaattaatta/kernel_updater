@@ -931,10 +931,14 @@ func isContainer() bool {
 }
 
 func latestInstalledDebianKernel() string {
-	out, _ := command("dpkg-query", "-W", "-f=${binary:Package}\n", "linux-image-[0-9]*")
+	out, _ := command("dpkg-query", "-W", "-f=${db:Status-Abbrev} ${binary:Package}\n", "linux-image-[0-9]*")
 	best := ""
-	for _, p := range strings.Fields(out) {
-		p = strings.TrimSuffix(p, ":amd64")
+	for _, p := range strings.Split(out, "\n") {
+		fields := strings.Fields(p)
+		if len(fields) != 2 || fields[0] != "ii" {
+			continue
+		}
+		p := strings.TrimSuffix(fields[1], ":amd64")
 		v := strings.TrimPrefix(p, "linux-image-")
 		if v != p && (best == "" || debVersionGreater(v, best)) {
 			best = v
