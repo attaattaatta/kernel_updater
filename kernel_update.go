@@ -37,7 +37,7 @@ import (
 
 const (
 	requestTimeout = 15 * time.Second
-	appVersion     = "1.2.0"
+	appVersion     = "1.2.1"
 	red            = "\033[0;91m"
 	green          = "\033[0;92m"
 	yellow         = "\033[0;93m"
@@ -593,11 +593,17 @@ func get(url string) ([]byte, error) {
 				err = e
 			} else {
 				err = fmt.Errorf("HTTP %s", r.Status)
+				if r.StatusCode >= 400 && r.StatusCode < 500 && r.StatusCode != http.StatusTooManyRequests {
+					logf("HTTP GET %s failed: %v\n", url, err)
+					return nil, err
+				}
 			}
 		}
 		logf("HTTP GET %s failed: %v\n", url, err)
 		last = err
-		time.Sleep(time.Duration(i+1) * time.Second)
+		if i < 2 {
+			time.Sleep(time.Duration(i+1) * time.Second)
+		}
 	}
 	return nil, last
 }
@@ -714,17 +720,38 @@ func parseRepos() []Repo {
 	return out
 }
 
-func packagesURL(r Repo) string {
-	return strings.TrimRight(r.URI, "/") + "/dists/" + r.Suite + "/" + r.Component + "/binary-amd64/Packages.gz"
+func packagesURLs(r Repo) []string {
+	base := strings.TrimRight(r.URI, "/") + "/dists/" + r.Suite + "/" + r.Component + "/binary-amd64/Packages."
+	return []string{base + "gz", base + "xz"}
 }
 
-func packageRecords(data []byte) []map[string]string {
-	z, e := gzip.NewReader(strings.NewReader(string(data)))
-	if e != nil {
-		return nil
+func packageRecords(data []byte, format string) ([]map[string]string, error) {
+	var raw []byte
+	switch format {
+	case "gz":
+		z, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		raw, err = io.ReadAll(z)
+		closeErr := z.Close()
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	case "xz":
+		cmd := exec.Command("xz", "-dc")
+		cmd.Stdin = bytes.NewReader(data)
+		var err error
+		raw, err = cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("xz decompression failed (xz-utils may be missing): %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported package index format: %s", format)
 	}
-	defer z.Close()
-	raw, _ := io.ReadAll(z)
 	var out []map[string]string
 	for _, rec := range strings.Split(string(raw), "\n\n") {
 		m := map[string]string{}
@@ -744,7 +771,7 @@ func packageRecords(data []byte) []map[string]string {
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func debVersionGreater(a, b string) bool {
@@ -800,21 +827,42 @@ func latestDistroKernel(osinfo OSInfo) (string, string, error) {
 	bestMeta, bestImage := "", ""
 	var errs []string
 	for _, r := range repos {
-		u := packagesURL(r)
-		if verboseMode {
-			fmt.Printf("[apt] fetch %s\n", u)
-		}
-		b, e := get(u)
-		if e != nil {
-			errs = append(errs, e.Error())
+		var recs []map[string]string
+		repoOK := false
+		for _, u := range packagesURLs(r) {
+			format := strings.TrimPrefix(filepath.Ext(u), ".")
 			if verboseMode {
-				fmt.Printf("[apt] fetch failed: %v\n", e)
+				fmt.Printf("[apt] fetch %s\n", u)
+			}
+			b, err := get(u)
+			if err != nil {
+				msg := fmt.Sprintf("%s: %v", u, err)
+				errs = append(errs, msg)
+				if verboseMode {
+					fmt.Printf("[apt] repo=%s suite=%s format=Packages.%s status=failed: %v\n", r.URI, r.Suite, format, err)
+				}
+				continue
+			}
+			recs, err = packageRecords(b, format)
+			if err != nil {
+				msg := fmt.Sprintf("%s: %v", u, err)
+				errs = append(errs, msg)
+				if verboseMode {
+					fmt.Printf("[apt] repo=%s suite=%s format=Packages.%s status=decompression failed: %v\n", r.URI, r.Suite, format, err)
+				}
+				continue
+			}
+			repoOK = true
+			if verboseMode {
+				fmt.Printf("[apt] repo=%s suite=%s format=Packages.%s status=ok records=%d\n", r.URI, r.Suite, format, len(recs))
+			}
+			break
+		}
+		if !repoOK {
+			if verboseMode {
+				fmt.Printf("[apt] repo=%s suite=%s status=unavailable (both Packages.gz and Packages.xz failed)\n", r.URI, r.Suite)
 			}
 			continue
-		}
-		recs := packageRecords(b)
-		if verboseMode {
-			fmt.Printf("[apt] %d package records from %s\n", len(recs), u)
 		}
 		found := 0
 		for _, p := range recs {
@@ -838,7 +886,7 @@ func latestDistroKernel(osinfo OSInfo) (string, string, error) {
 			bestMeta, bestImage = v, img
 		}
 		if found == 0 && verboseMode {
-			fmt.Printf("[apt] no %s in %s\n", meta, u)
+			fmt.Printf("[apt] no %s in %s suite=%s\n", meta, r.URI, r.Suite)
 		}
 	}
 	if verboseMode {
